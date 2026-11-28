@@ -7,21 +7,20 @@ from threading import Thread
 from PyQt5.QtCore import QSettings, QStandardPaths, Qt, pyqtSignal
 from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QTextEdit, QVBoxLayout,
 )
 
-import model_api
-from chat_memory import MemoryStore, MemoryStoreError, NOTES_LIMIT, RECENT_TURNS
-from voice import Recorder, Speaker
+from . import model_api
+from .chat_memory import MemoryStore, MemoryStoreError, NOTES_LIMIT, RECENT_TURNS
+from .credentials import CredentialStoreError, load_api_keys, save_api_keys
+from .persona import PERSONA
+from .voice import Recorder, Speaker, tts_endpoint
 
 
-PERSONA = (
-    '你是同人桌宠曳尔沐，像通过翻盖电话接通信号的朋友。'
-    '用自然、轻快的语气和用户聊天，偶尔用一点来电梗。'
-    '默认用用户的语言，闲聊尽量简短，用户请你认真解释时就认真回答。'
-)
 REMEMBER_PREFIX = re.compile(r'^记住\s*[:：]\s*')
+VOICE_STARTING = '正在载入角色语音，载入后会自动朗读…'
+VOICE_WAITING = '正在合成角色语音…'
 FIELDS = (
     ('chat_base', '聊天 Base URL', 'https://api.openai.com/v1'),
     ('chat_model', '聊天模型 ID', ''),
@@ -29,26 +28,73 @@ FIELDS = (
     ('stt_base', '转写 Base URL', 'https://api.openai.com/v1'),
     ('stt_model', '转写模型 ID', 'gpt-4o-mini-transcribe'),
     ('stt_key', '转写 API Key', ''),
+    ('tts_base', '角色语音地址', 'http://127.0.0.1:9886'),
+    ('tts_reference', '参考音频', ''),
+    ('tts_prompt', '参考音频台词', ''),
 )
+KEY_FIELDS = {
+    'chat_key': ('chat_base', 'chat/completions', 'ELYMS_API_KEY'),
+    'stt_key': ('stt_base', 'audio/transcriptions', 'ELYMS_STT_API_KEY'),
+}
+
+
+def key_endpoint(name, base):
+    try:
+        return model_api.api_url(base, KEY_FIELDS[name][1])
+    except model_api.ModelError:
+        return None
+
+
+def local_voice_defaults():
+    source_dir = Path(__file__).resolve().parent.parent
+    config_dir = Path(QStandardPaths.writableLocation(QStandardPaths.GenericConfigLocation))
+    path = config_dir / 'ElymsDesktopPet' / 'tts-local.json'
+    if source_dir.name == 'src':
+        checkout_config = source_dir.parent / 'tts-local.json'
+        if checkout_config.is_file():
+            path = checkout_config
+    try:
+        defaults = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return defaults if isinstance(defaults, dict) else {}
 
 
 class ChatWindow(QDialog):
     work_finished = pyqtSignal(str, str, bool)
 
-    def __init__(self, on_reply):
+    def __init__(self, on_reply, voice_startup=None):
         super().__init__()
         self.setWindowTitle('曳尔沐 · 通讯终端')
         self.resize(480, 520)
         self.on_reply = on_reply
+        self.voice_startup = voice_startup
+        if self.voice_startup is not None:
+            self.voice_startup.finished.connect(self.voice_startup_finished)
         self.settings = QSettings('ElymsDesktopPet', 'ElymsDesktopPet')
         data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation))
         self.memory = MemoryStore(data_dir / 'ElymsDesktopPet' / 'memory.sqlite3')
         self.config = {}
-        for name, label, default in FIELDS:
-            self.config[name] = (
-                os.environ.get('ELYMS_API_KEY' if name == 'chat_key' else 'ELYMS_STT_API_KEY', '')
-                if name.endswith('_key') else self.settings.value(name, default, type=str)
-            )
+        self.key_store_error = ''
+        try:
+            self.saved_keys = load_api_keys()
+        except CredentialStoreError as exc:
+            self.saved_keys = {}
+            self.key_store_error = str(exc)
+        local_defaults = local_voice_defaults()
+        for name, _, default in FIELDS:
+            if name in KEY_FIELDS:
+                continue
+            deployed_default = local_defaults.get(name)
+            if name.startswith('tts_') and isinstance(deployed_default, str):
+                default = deployed_default
+            self.config[name] = self.settings.value(name, default, type=str)
+        for name, (base, _, environment) in KEY_FIELDS.items():
+            saved = self.saved_key(name, key_endpoint(name, self.config[base]))
+            self.config[name] = saved or os.environ.get(environment, '')
+        self.config['tts_enabled'] = self.settings.value(
+            'tts_enabled', local_defaults.get('enabled') is True, type=bool,
+        )
         self.history = []
         self.last_reply = ''
         self.pending = False
@@ -97,6 +143,8 @@ class ChatWindow(QDialog):
         layout.addWidget(self.transcript, 1)
         layout.addWidget(self.status)
         layout.addLayout(input_row)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
         self.restore_chat()
 
     def show_mode(self):
@@ -143,38 +191,153 @@ class ChatWindow(QDialog):
             widget.setEnabled(not self.pending and not recording)
         self.speak_button.setEnabled(bool(self.last_reply) and not recording)
 
+    def saved_key(self, name, endpoint):
+        record = self.saved_keys.get(name)
+        return record['key'] if record and record['endpoint'] == endpoint else ''
+
+    def connect_key_field(self, name, base_field, key_field, remember):
+        endpoint = key_endpoint(name, base_field.text())
+        filled_key = key_field.text()
+        remember.setChecked(bool(self.saved_key(name, endpoint)))
+
+        def address_changed(base):
+            nonlocal endpoint, filled_key
+            current = key_endpoint(name, base)
+            if current == endpoint:
+                return
+            endpoint = current
+            remember.setChecked(False)
+            if key_field.text() == filled_key:
+                filled_key = self.saved_key(name, endpoint)
+                key_field.setText(filled_key)
+                remember.setChecked(bool(filled_key))
+
+        base_field.textChanged.connect(address_changed)
+
     def edit_settings(self):
         dialog = QDialog(self)
         dialog.setWindowTitle('通讯设置')
         dialog.setMinimumWidth(440)
         form = QFormLayout(dialog)
         fields = {}
+        remember_keys = {}
+        tts_enabled = QCheckBox('使用本机 GPT-SoVITS 朗读')
+        tts_enabled.setChecked(self.config['tts_enabled'])
         for name, label, _ in FIELDS:
+            if name == 'tts_base':
+                form.addRow('角色语音', tts_enabled)
             field = QLineEdit(self.config[name])
-            if name.endswith('_key'):
+            if name in KEY_FIELDS:
                 field.setEchoMode(QLineEdit.Password)
-            form.addRow(label, field)
+                remember = QCheckBox('记住')
+                remember.setAccessibleName(f'记住{label}')
+                key_row = QHBoxLayout()
+                key_row.addWidget(field, 1)
+                key_row.addWidget(remember)
+                form.addRow(label, key_row)
+                remember_keys[name] = remember
+            elif name == 'tts_reference':
+                choose = QPushButton('选择 WAV…')
+                choose.clicked.connect(lambda _checked=False, target=field: self.pick_reference(dialog, target))
+                audio_row = QHBoxLayout()
+                audio_row.addWidget(field, 1)
+                audio_row.addWidget(choose)
+                form.addRow(label, audio_row)
+            else:
+                form.addRow(label, field)
+            if name.startswith('tts_'):
+                field.setEnabled(tts_enabled.isChecked())
+                tts_enabled.toggled.connect(field.setEnabled)
             fields[name] = field
-        tip = QLabel('聊天模型留空可使用离线演示。Key 仅在本次运行中保留。录音只发送给所填的转写服务。')
+        for name, remember in remember_keys.items():
+            base = KEY_FIELDS[name][0]
+            self.connect_key_field(name, fields[base], fields[name], remember)
+        choose.setEnabled(tts_enabled.isChecked())
+        tts_enabled.toggled.connect(choose.setEnabled)
+        tip = QLabel('勾选「记住」可在系统凭据中保存对应地址的 API Key。聊天模型留空可使用离线演示。'
+                     '参考台词须与 WAV 一致。配置了后台启动器时，桌宠会自动启动角色语音服务。')
         tip.setWordWrap(True)
         form.addRow(tip)
+        error_line = QLabel()
+        error_line.setWordWrap(True)
+        error_line.setTextFormat(Qt.PlainText)
+        error_line.setText(self.key_store_error)
+        error_line.setVisible(bool(self.key_store_error))
+        form.addRow(error_line)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
+
+        def validate():
+            new = {name: field.text().strip() for name, field in fields.items()}
+            if tts_enabled.isChecked():
+                try:
+                    tts_endpoint(new['tts_base'])
+                except ValueError as exc:
+                    error_line.setText(str(exc))
+                    error_line.show()
+                    return
+                if not Path(new['tts_reference']).is_file() or not new['tts_prompt']:
+                    error_line.setText('请填写本机参考音频和录音里说的台词。')
+                    error_line.show()
+                    return
+            try:
+                self.update_saved_keys(new, remember_keys)
+            except CredentialStoreError as exc:
+                error_line.setText(str(exc))
+                error_line.show()
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(validate)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec_() == QDialog.Accepted:
             new = {name: field.text().strip() for name, field in fields.items()}
+            new['tts_enabled'] = tts_enabled.isChecked()
             changed_model = (new['chat_base'], new['chat_model']) != (
                 self.config['chat_base'], self.config['chat_model']
             )
+            if self.speaker is not None and any(new[k] != self.config[k] for k in new if k.startswith('tts_')):
+                self.speaker.stop()
             self.config = new
             for name, value in new.items():
-                if not name.endswith('_key'):
+                if name not in KEY_FIELDS:
                     self.settings.setValue(name, value)
             if changed_model:
                 self.restore_chat()
             else:
                 self.show_mode()
+
+    def update_saved_keys(self, config, remember_keys):
+        changes = {}
+        for name, remember in remember_keys.items():
+            endpoint = key_endpoint(name, config[KEY_FIELDS[name][0]])
+            if remember.isChecked() and config[name]:
+                if endpoint is None:
+                    raise CredentialStoreError('请先填写有效的 Base URL，再记住 API Key。')
+                record = {'endpoint': endpoint, 'key': config[name]}
+                if record != self.saved_keys.get(name):
+                    changes[name] = record
+            elif self.saved_key(name, endpoint):
+                changes[name] = None
+        if not changes:
+            return
+        previous = load_api_keys()
+        updated = previous.copy()
+        for name, record in changes.items():
+            if record is None:
+                if previous.get(name) == self.saved_keys.get(name):
+                    updated.pop(name, None)
+            else:
+                updated[name] = record
+        if updated != previous:
+            save_api_keys(updated)
+        self.saved_keys = updated
+        self.key_store_error = ''
+
+    def pick_reference(self, dialog, field):
+        filename, _ = QFileDialog.getOpenFileName(dialog, '选择参考音频', field.text(), 'WAV 音频 (*.wav)')
+        if filename:
+            field.setText(filename)
 
     def edit_memory(self):
         try:
@@ -339,12 +502,51 @@ class ChatWindow(QDialog):
         self.settings.setValue('auto_speak', enabled)
         if not enabled and self.speaker is not None:
             self.speaker.stop()
+            self.finish_speech_wait()
+
+    def finish_speech_wait(self):
+        if self.status.text() in (VOICE_STARTING, VOICE_WAITING):
+            self.show_mode()
+
+    def voice_startup_finished(self, error):
+        if self.status.text() == VOICE_STARTING and self.isVisible():
+            if error:
+                self.status.setText(error)
+            else:
+                self.speak()
+
+    def voice_unavailable(self):
+        if self.voice_startup is not None and self.voice_startup.matches(self.config['tts_base']):
+            self.voice_startup.ready = False
+            self.status.setText('角色语音服务已断开，再点一次「朗读回复」可重新启动。')
+        else:
+            self.status.setText('无法连接角色语音服务，请检查本机 GPT-SoVITS 是否已启动。')
 
     def speak(self):
         if self.speaker is None:
             self.speaker = Speaker(self)
             self.speaker.failed.connect(self.status.setText)
-        if not self.speaker.say(self.last_reply):
+            self.speaker.local_playing.connect(self.finish_speech_wait)
+            self.speaker.local_unavailable.connect(self.voice_unavailable)
+        local_voice = None
+        if self.config['tts_enabled']:
+            local_voice = (self.config['tts_base'], self.config['tts_reference'], self.config['tts_prompt'])
+            try:
+                tts_endpoint(local_voice[0])
+            except ValueError as exc:
+                self.status.setText(str(exc))
+                return
+            if not Path(local_voice[1]).is_file() or not local_voice[2]:
+                self.status.setText('请在模型设置里填写角色语音的参考音频和台词。')
+                return
+            startup = self.voice_startup
+            if startup is not None and startup.matches(local_voice[0]) and not startup.ready:
+                self.status.setText(VOICE_STARTING)
+                startup.start()
+                return
+            local_voice = (local_voice[0], str(Path(local_voice[1]).resolve()), local_voice[2])
+            self.status.setText(VOICE_WAITING)
+        if not self.speaker.say(self.last_reply, local_voice):
             self.status.setText('系统未提供可用朗读语音，请在系统设置中安装语音。')
 
     def toggle_recording(self):
@@ -384,4 +586,5 @@ class ChatWindow(QDialog):
             self.refresh_controls()
         if self.speaker is not None:
             self.speaker.stop()
+            self.finish_speech_wait()
         super().closeEvent(event)

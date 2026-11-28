@@ -2,29 +2,33 @@ import math
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
+from PyQt5.QtCore import QElapsedTimer, QPointF, QRectF, QSettings, Qt, QTimer
 from PyQt5.QtGui import QColor, QCursor, QFont, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
 
-from chat_window import ChatWindow
+from .animation import PetAnimation
+from .chat_window import ChatWindow, local_voice_defaults
+from .voice import VoiceStartup
 
 
 class ElymsPet(QWidget):
     CALL_SECONDS = 2.7
     SIZES = (('小', 155), ('中', 220), ('大', 300))
 
-    def __init__(self, image):
+    def __init__(self, image, voice_startup=None):
         flags = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         super().__init__(None, flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setWindowTitle('曳尔沐桌宠')
         self.setCursor(Qt.OpenHandCursor)
-        self.image = image
+        self.animation = PetAnimation(image)
+        self.image_ratio = image.width() / image.height()
         self.press_point = None
         self.dragging = False
         self.call_started = -self.CALL_SECONDS
         self.chat_window = None
+        self.voice_startup = voice_startup
         self.clock = QElapsedTimer()
         self.clock.start()
         self.set_pet_height(220)
@@ -34,13 +38,13 @@ class ElymsPet(QWidget):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
-        self.timer.start(33)
+        self.timer.start(25)
 
     def set_pet_height(self, height):
         old_corner = self.geometry().bottomRight()
         self.pet_height = height
-        self.pet_width = round(self.image.width() * height / self.image.height())
-        self.sprite = self.image.scaledToHeight(height * 2, Qt.SmoothTransformation)
+        self.pet_width = round(self.image_ratio * height)
+        self.animation.resize(height)
         self.setFixedSize(max(170, self.pet_width + 34), height + 61)
         if self.isVisible():
             screen = QApplication.screenAt(old_corner) or QApplication.primaryScreen()
@@ -53,19 +57,21 @@ class ElymsPet(QWidget):
         now = self.clock.elapsed() / 1000
         elapsed = now - self.call_started
         bob = 0 if self.dragging else 1.7 * math.sin(now * 2.5)
-        angle = 0
+        angle = 0 if self.dragging else 0.8 * math.sin(now * 2.35)
+        breath = 0 if self.dragging else 0.009 * math.sin(now * 3.1)
         if elapsed < 0.7 and not self.dragging:
             phase = elapsed / 0.7
             bob -= 11 * math.sin(phase * math.pi)
-            angle = 4 * math.sin(phase * math.tau * 2) * (1 - phase)
+            angle += 4 * math.sin(phase * math.tau * 2) * (1 - phase)
 
         painter = QPainter(self)
         painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         painter.save()
         painter.translate(self.width() / 2, 48 + self.pet_height + bob)
         painter.rotate(angle)
+        painter.scale(1 - breath / 2, 1 + breath)
         target = QRectF(-self.pet_width / 2, -self.pet_height, self.pet_width, self.pet_height)
-        painter.drawPixmap(target, self.sprite, QRectF(self.sprite.rect()))
+        self.animation.draw(painter, target, now, elapsed, self.dragging)
         painter.restore()
         if elapsed < self.CALL_SECONDS:
             self.paint_call(painter, elapsed)
@@ -137,7 +143,7 @@ class ElymsPet(QWidget):
 
     def open_chat(self):
         if self.chat_window is None:
-            self.chat_window = ChatWindow(self.play_call)
+            self.chat_window = ChatWindow(self.play_call, self.voice_startup)
             QApplication.instance().aboutToQuit.connect(self.chat_window.close)
         self.chat_window.show()
         self.chat_window.raise_()
@@ -165,14 +171,25 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName('Elyms Desktop Pet')
     app.setQuitOnLastWindowClosed(False)
-    image = QPixmap(str(Path(__file__).with_name('elyms.png')))
+    image = QPixmap(str(Path(__file__).with_name('assets') / 'elyms.png'))
     if image.isNull():
         QMessageBox.critical(None, '曳尔沐桌宠', '无法读取 elyms.png，请完整解压后再启动。')
         return 1
-    pet = ElymsPet(image)
+    defaults = local_voice_defaults()
+    voice_startup = None
+    launcher = defaults.get('voice_launcher')
+    base = defaults.get('tts_base')
+    if isinstance(launcher, dict) and isinstance(base, str):
+        try:
+            voice_startup = VoiceStartup(launcher, base, app)
+        except ValueError:
+            pass
+    pet = ElymsPet(image, voice_startup)
     pet.show()
+    if voice_startup is not None:
+        app.aboutToQuit.connect(voice_startup.stop)
+        settings = QSettings('ElymsDesktopPet', 'ElymsDesktopPet')
+        enabled = settings.value('tts_enabled', defaults.get('enabled') is True, type=bool)
+        if enabled and voice_startup.matches(settings.value('tts_base', base, type=str)):
+            voice_startup.start()
     return app.exec_()
-
-
-if __name__ == '__main__':
-    sys.exit(main())

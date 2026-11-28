@@ -1,7 +1,13 @@
 .venv/
 __pycache__/
 *.py[cod]
+build/
+dist/
+*.egg-info/
 .env
 .env.*
+tts-local.json
+/曳尔沐中文语音/
+/曳尔沐中文语音.zip
 .DS_Store
 Thumbs.db
