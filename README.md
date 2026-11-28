@@ -12,17 +12,6 @@
 | Windows 10/11（x64） | 双击 `Start-Windows.cmd`。 |
 | macOS（Apple 芯片或 Intel） | 双击 `Start-Mac.command`。也可以在终端输入 `bash `，把脚本拖进去，再按回车。 |
 
-## 开发
-
-在仓库根目录创建并激活虚拟环境，再运行以下命令。
-
-```sh
-python -m pip install -e .
-python -m elyms_desktop_pet
-```
-
-安装后也可以使用 `elyms-desktop-pet` 启动。项目依赖和构建配置集中在 `pyproject.toml`。
-
 ```text
 src/elyms_desktop_pet/
 ├── __main__.py       # python -m 启动入口
