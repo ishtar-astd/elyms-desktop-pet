@@ -4,7 +4,7 @@
 
 ## 启动
 
-先解压。推荐使用 [Python 3.12 或 3.13](https://www.python.org/downloads/)。首次运行会联网安装 PyQt5，依赖放在项目目录下的 `.venv`。
+推荐使用 [Python 3.12 或 3.13](https://www.python.org/downloads/)。首次运行会联网安装 PyQt5，依赖放在项目目录下的 `.venv`。
 
 | 系统 | 启动方式 |
 | --- | --- |
